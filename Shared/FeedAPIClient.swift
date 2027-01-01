@@ -95,7 +95,7 @@ final class FeedAPIClient {
             do {
                 let posts = try await fetchCustomJSON(urlString: custom)
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                return ConnectionTestResult(ok: true, summary: "Custom feed OK · \(posts.count) posts (\(ms) ms)", latencyMs: ms)
+                return ConnectionTestResult(ok: true, summary: "Feed OK - \(posts.count) posts (\(ms) ms)", latencyMs: ms)
             } catch {
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: ms)
@@ -104,7 +104,7 @@ final class FeedAPIClient {
 
         let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
-            return ConnectionTestResult(ok: false, summary: "Enter a Reddit OAuth token or custom JSON feed URL first.", latencyMs: 0)
+            return ConnectionTestResult(ok: false, summary: "Enter a Reddit OAuth token or RSS / Atom / JSON Feed URL first.", latencyMs: 0)
         }
 
         do {
@@ -182,11 +182,12 @@ final class FeedAPIClient {
         guard let url = URL(string: urlString) else { throw APIError.invalidURL }
         var req = URLRequest(url: url)
         req.timeoutInterval = 18
+        req.setValue("application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, */*", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw APIError.httpStatus(http.statusCode, "Custom feed failed")
         }
-        return try JSONDecoder().decode([SocialPost].self, from: data)
+        return try UniversalFeedParser.parse(data: data, sourceURL: url)
     }
 
     private func sendRequest(url: URL, method: String, token: String, formBody: [String: String]?) async throws -> Data {
@@ -194,7 +195,7 @@ final class FeedAPIClient {
         req.httpMethod = method
         req.timeoutInterval = 18
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("watchOS:com.wristreddit.app:v2.2.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("watchOS:com.wristreddit.app:v3.0.0", forHTTPHeaderField: "User-Agent")
         if let formBody {
             var comps = URLComponents()
             comps.queryItems = formBody.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -221,11 +222,18 @@ final class FeedAPIClient {
             let cleanInitials = String(sub.replacingOccurrences(of: "r/", with: "").prefix(2)).uppercased()
             let mediaSource = d.crosspost_parent_list?.first ?? d
 
-            let directImage = Self.extractImageURL(from: mediaSource)
+            let galleryURLs = Self.extractGalleryImageURLs(from: mediaSource)
+            let directImage = galleryURLs.first ?? Self.extractImageURL(from: mediaSource)
             let videoURL = mediaSource.secure_media?.reddit_video?.fallback_url?.unescapingHTMLEntities
             let durationLabel = mediaSource.secure_media?.reddit_video?.duration.map { sec in
                 String(format: "%d:%02d", sec / 60, sec % 60)
             }
+            let externalLink = Self.extractExternalLink(from: mediaSource)
+            let rawFlair = d.link_flair_text?.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines)
+            let flairText = (rawFlair?.isEmpty == false) ? rawFlair : nil
+            let isSpoiler = (d.spoiler ?? false) || (mediaSource.spoiler ?? false)
+            let isNSFW = (d.over_18 ?? false) || (mediaSource.over_18 ?? false)
+            let isPinned = d.stickied ?? false
             let permalink = d.permalink.map { "https://www.reddit.com\($0)" } ?? "https://www.reddit.com/"
 
             return SocialPost(
@@ -240,8 +248,15 @@ final class FeedAPIClient {
                 title: d.title?.unescapingHTMLEntities,
                 body: (d.selftext ?? "").unescapingHTMLEntities,
                 imageURLString: directImage,
+                mediaGalleryURLStrings: galleryURLs,
                 videoURLString: videoURL,
                 videoDurationLabel: durationLabel,
+                externalLinkURLString: externalLink?.url,
+                externalLinkDomain: externalLink?.domain,
+                flairText: flairText,
+                isSpoiler: isSpoiler,
+                isNSFW: isNSFW,
+                isPinned: isPinned,
                 webURLString: permalink,
                 likeCount: d.score ?? 0,
                 commentCount: d.num_comments ?? 0,
@@ -255,6 +270,26 @@ final class FeedAPIClient {
             )
         }
         return FeedPage(posts: posts, nextCursor: listing.data.after)
+    }
+
+    private static func extractGalleryImageURLs(from d: RedditListingResponse.ListingData.Child.PostData) -> [String] {
+        guard let items = d.gallery_data?.items, !items.isEmpty,
+              let metadata = d.media_metadata else {
+            return []
+        }
+        var urls: [String] = []
+        var seen = Set<String>()
+        for item in items {
+            guard let meta = metadata[item.media_id],
+                  let raw = meta.p?.last?.u ?? meta.s?.u else {
+                continue
+            }
+            let cleaned = raw.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty && seen.insert(cleaned).inserted {
+                urls.append(cleaned)
+            }
+        }
+        return urls
     }
 
     private static func extractImageURL(from d: RedditListingResponse.ListingData.Child.PostData) -> String? {
@@ -274,6 +309,31 @@ final class FeedAPIClient {
             return preview.unescapingHTMLEntities
         }
         return nil
+    }
+
+    private static func extractExternalLink(from d: RedditListingResponse.ListingData.Child.PostData) -> (url: String, domain: String)? {
+        guard d.is_self != true,
+              let raw = d.url_overridden_by_dest?.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let rawHost = url.host?.lowercased() else {
+            return nil
+        }
+        let bareHost = rawHost.replacingOccurrences(of: "www.", with: "")
+        if bareHost == "reddit.com" || bareHost.hasSuffix(".reddit.com") ||
+           bareHost == "redd.it" || bareHost.hasSuffix(".redd.it") ||
+           bareHost == "reddituploads.com" || bareHost.hasSuffix(".reddituploads.com") {
+            return nil
+        }
+        let lowerPath = url.path.lowercased()
+        if lowerPath.hasSuffix(".jpg") || lowerPath.hasSuffix(".jpeg") ||
+           lowerPath.hasSuffix(".png") || lowerPath.hasSuffix(".webp") ||
+           lowerPath.hasSuffix(".gif") || lowerPath.hasSuffix(".mp4") {
+            return nil
+        }
+        return (raw, bareHost)
     }
 
     private func parseCommentsJSON(_ data: Data) -> [SocialComment] {
@@ -376,6 +436,11 @@ private struct RedditListingResponse: Decodable {
                 let saved: Bool?
                 let permalink: String?
                 let url_overridden_by_dest: String?
+                let link_flair_text: String?
+                let spoiler: Bool?
+                let over_18: Bool?
+                let stickied: Bool?
+                let is_self: Bool?
                 let preview: Preview?
                 let secure_media: SecureMedia?
                 let gallery_data: GalleryData?

@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
-          NOTES="WristReddit v2.2.0 — 100% free Apple Watch Reddit client (**WristReddit.ipa**) with multi-account switching (Main, Alt, Guest/Private isolated sessions), strictly separate Watch-only vs iPhone-only search history, full-screen OLED Big Cards, hardware-downsampled image cache, AirPods-safe muted autoplay AVPlayer, double-tap to upvote, Crown+Drag photo zoom, Hot/New/Top/Rising sort, custom quick replies, and 1-tap Live Web."
+          NOTES="WristReddit v3.0.0 Flagship — 100% free Apple Watch Reddit client (**WristReddit.ipa**) featuring universal free RSS/Atom/JSON Feed parser, multi-account switching (Main/Alt/Guest isolated sessions), strictly separate Watch-only vs iPhone-only searches, multi-photo galleries, Apollo-style collapsible colored comment threads with OP badges, hands-free Read Aloud TTS, Apple Handoff, spoiler/NSFW veil, swipeable Saved & Read Queue decks, Hot/New/Top/Rising sort, custom Watch accent themes, and a 4-tab iOS 17 companion app."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "WristReddit Latest IPA" --notes "${NOTES}"
             gh release upload "${TAG}" build/WristReddit.ipa --clobber
