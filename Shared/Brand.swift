@@ -68,19 +68,19 @@ enum AppBrand {
     static let previewPosts: [SocialPost] = [
         SocialPost(
             id: "t3_wr_preview_1",
-            author: "u/volcano_cam",
-            handle: "r/natureismetal",
+            author: "u/solar_watch",
+            handle: "r/space",
             isVerified: false,
-            avatarInitials: "NM",
+            avatarInitials: "SP",
             avatarColorHex: "dc2626",
-            community: "r/natureismetal",
+            community: "r/space",
             relativeTime: "3h",
-            title: "Molten lava lake churning inside Kīlauea crater (50x timelapse)",
-            body: "Captured by the USGS Hawaiian Volcano Observatory showing tectonic-like crust motion across the summit lava lake.",
-            imageURLString: nil,
+            title: "M-class solar flare erupting off the Sun's limb captured by NASA SDO",
+            body: "Extreme ultraviolet footage from the Solar Dynamics Observatory showing plasma loops arching thousands of miles above the surface.",
+            imageURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~thumb.jpg",
             videoURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~mobile.mp4",
-            videoDurationLabel: "0:41",
-            webURLString: "https://www.reddit.com/r/natureismetal/",
+            videoDurationLabel: "1:19",
+            webURLString: "https://www.reddit.com/r/space/",
             likeCount: 24810,
             commentCount: 742,
             repostCount: 0,
@@ -90,8 +90,8 @@ enum AppBrand {
             isBookmarked: false,
             isRepostItem: false,
             comments: [
-                SocialComment(author: "u/geo_nerds", handle: "u/geo_nerds", text: "Watching plate tectonics happen in miniature at 50x speed never gets old.", relativeTime: "2h", score: 1840, depth: 0),
-                SocialComment(author: "u/kilauea_local", handle: "u/kilauea_local", text: "The glow against the night clouds from the rim overlook is surreal in person.", relativeTime: "1h", score: 612, depth: 1)
+                SocialComment(author: "u/astro_nerds", handle: "u/astro_nerds", text: "That coronal loop is several Earths tall — looks incredible on OLED.", relativeTime: "2h", score: 1840, depth: 0),
+                SocialComment(author: "u/northern_sky", handle: "u/northern_sky", text: "Fingers crossed for strong aurora activity across Canada this week.", relativeTime: "1h", score: 612, depth: 1)
             ]
         ),
         SocialPost(
@@ -132,7 +132,7 @@ enum AppBrand {
             relativeTime: "7h",
             title: "Night launch of Falcon 9 lighting up the Atlantic coast",
             body: "Watch the exhaust plume expand as the first stage climbs above the clouds.",
-            imageURLString: nil,
+            imageURLString: "https://images-assets.nasa.gov/image/KSC-20260213-PH-SPX01_0001/KSC-20260213-PH-SPX01_0001~small.jpg",
             videoURLString: "https://images-assets.nasa.gov/video/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013~mobile.mp4",
             videoDurationLabel: "2:23",
             webURLString: "https://www.reddit.com/r/BeAmazed/",
