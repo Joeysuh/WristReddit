@@ -7,13 +7,30 @@ enum AppBrand {
     static let storagePrefix = "wristreddit.v2"
     static let callbackScheme = "wristreddit"
     static let primaryWebURLString = "https://www.reddit.com/"
+    static let loginWebURLString = "https://www.reddit.com/login/"
     static let composeBlankURLString = "https://www.reddit.com/submit"
     static let accentColor = Color(red: 1.0, green: 0.27, blue: 0.0)
     static let inputPlaceholder = "r/subreddit"
     static let inputHint = "e.g. r/applewatch, r/pics, r/BeAmazed"
     static let apiTokenTitle = "Reddit OAuth Token (Optional)"
     static let apiTokenPlaceholder = "Paste Reddit OAuth Bearer token"
-    static let apiSetupHint = "Add a Reddit OAuth token or custom JSON feed URL for your live zero-URL-bar native feed. Without a token, WristReddit shows a local preview + 1-tap Live Web mode."
+    static let apiSetupHint = "100% free via Live Web or your own Custom JSON feed URL. Optional Reddit OAuth token enables direct native reads/writes for this account."
+
+    static var defaultAccounts: [AccountProfile] {
+        [
+            AccountProfile(label: "Main", handle: "u/main", colorHex: "ff4500", ephemeralWebSession: false),
+            AccountProfile(label: "Alt", handle: "u/alt", colorHex: "a855f7", ephemeralWebSession: true),
+            AccountProfile(label: "Guest", handle: "Private", colorHex: "64748b", ephemeralWebSession: true)
+        ]
+    }
+
+    static func searchWebURL(query: String) -> URL? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return URL(string: "https://www.reddit.com/search/") }
+        var comps = URLComponents(string: "https://www.reddit.com/search/")
+        comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        return comps?.url
+    }
 
     static let defaultChannels: [FeedChannel] = [
         FeedChannel(title: "Home", query: "best", webURLString: "https://www.reddit.com/", symbolName: "house.fill"),

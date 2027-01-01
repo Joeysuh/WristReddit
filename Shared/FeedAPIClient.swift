@@ -54,6 +54,27 @@ final class FeedAPIClient {
         return try decodeRedditListing(data)
     }
 
+    func searchPosts(query: String, settings: WatchQOLSettings) async throws -> [SocialPost] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let custom = settings.customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            let all = try await fetchCustomJSON(urlString: custom)
+            let needle = trimmed.lowercased()
+            return all.filter {
+                "\($0.title ?? "") \($0.body) \($0.author) \($0.community ?? "")".lowercased().contains(needle)
+            }
+        }
+        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return [] }
+        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+        guard let url = URL(string: "https://oauth.reddit.com/search.json?q=\(encoded)&limit=20&sort=relevance&raw_json=1") else {
+            throw APIError.invalidURL
+        }
+        let data = try await sendRequest(url: url, method: "GET", token: token, formBody: nil)
+        return try decodeRedditListing(data).posts
+    }
+
     func fetchComments(for post: SocialPost, settings: WatchQOLSettings) async throws -> [SocialComment] {
         let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else {
@@ -173,7 +194,7 @@ final class FeedAPIClient {
         req.httpMethod = method
         req.timeoutInterval = 18
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("watchOS:com.wristreddit.app:v2.1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("watchOS:com.wristreddit.app:v2.2.0", forHTTPHeaderField: "User-Agent")
         if let formBody {
             var comps = URLComponents()
             comps.queryItems = formBody.map { URLQueryItem(name: $0.key, value: $0.value) }
