@@ -1,132 +1,109 @@
 import Foundation
 
 enum APIError: LocalizedError {
-    case invalidURL
-    case missingToken
-    case unauthorized
-    case rateLimited
+    case invalidURL, missingToken, unauthorized, rateLimited, decodingFailed
     case httpStatus(Int, String)
-    case decodingFailed
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL: return "Invalid feed URL."
-        case .missingToken: return "Add a Reddit OAuth token or custom feed URL in the WristReddit iPhone app."
-        case .unauthorized: return "Reddit OAuth token was rejected (401). Check your token in the iPhone app."
-        case .rateLimited: return "Reddit API rate limit reached (429). Try again shortly."
-        case .httpStatus(let code, let detail): return "Reddit API error \(code): \(detail)"
-        case .decodingFailed: return "Could not read Reddit feed response."
+        case .invalidURL: "Invalid feed URL."
+        case .missingToken: "Add a Reddit OAuth token or custom feed URL in the WristReddit iPhone app."
+        case .unauthorized: "Reddit OAuth token was rejected (401). Check your token in the iPhone app."
+        case .rateLimited: "Reddit API rate limit reached (429). Try again shortly."
+        case .httpStatus(let code, let detail): "Reddit API error \(code): \(detail)"
+        case .decodingFailed: "Could not read Reddit feed response."
         }
     }
 }
 
 final class FeedAPIClient {
-    func fetchFeed(channel: FeedChannel, settings: WatchQOLSettings, cursor: String? = nil) async throws -> FeedPage {
-        let custom = settings.customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty {
-            let posts = try await fetchCustomJSON(urlString: custom)
-            return FeedPage(posts: posts, nextCursor: nil)
-        }
+    private static let excludedHosts: Set<String> = ["reddit.com", "redd.it", "reddituploads.com"]
+    private static let imageExtensions = [".jpg", ".jpeg", ".png", ".webp"]
+    private static let mediaExtensions = imageExtensions + [".gif", ".mp4"]
 
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else {
-            return FeedPage(posts: AppBrand.previewPosts, nextCursor: nil)
+    func fetchFeed(channel: FeedChannel, settings: WatchQOLSettings, cursor: String? = nil) async throws -> FeedPage {
+        let custom = settings.customFeedURL.trimmed
+        if !custom.isEmpty {
+            return FeedPage(posts: try await UniversalFeedParser.fetch(urlString: custom), nextCursor: nil)
         }
+        let token = settings.apiToken.trimmed
+        guard !token.isEmpty else { return FeedPage(posts: AppBrand.previewPosts, nextCursor: nil) }
 
         let sort = settings.sortOrder.rawValue
-        var path: String
-        if channel.query.lowercased().hasPrefix("r/") {
-            path = "/\(channel.query)/\(sort).json?limit=25&raw_json=1"
-        } else {
-            let homeSort = settings.sortOrder == .hot ? "best" : sort
-            path = "/\(homeSort).json?limit=25&raw_json=1"
-        }
-        if settings.sortOrder == .top {
-            path += "&t=day"
-        }
+        var path = channel.query.lowercased().hasPrefix("r/")
+            ? "/\(channel.query)/\(sort).json?limit=25&raw_json=1"
+            : "/\(settings.sortOrder == .hot ? "best" : sort).json?limit=25&raw_json=1"
+        if settings.sortOrder == .top { path += "&t=day" }
         if let cursor, !cursor.isEmpty {
-            let encoded = cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cursor
-            path += "&after=\(encoded)"
+            path += "&after=\(cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cursor)"
         }
-
         guard let url = URL(string: "https://oauth.reddit.com\(path)") else { throw APIError.invalidURL }
-        let data = try await sendRequest(url: url, method: "GET", token: token, formBody: nil)
-        return try decodeRedditListing(data)
+        let data = try await send(url: url, method: "GET", token: token)
+        return try decodeListing(data)
     }
 
     func searchPosts(query: String, settings: WatchQOLSettings) async throws -> [SocialPost] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = query.trimmed
         guard !trimmed.isEmpty else { return [] }
-        let custom = settings.customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let custom = settings.customFeedURL.trimmed
         if !custom.isEmpty {
-            let all = try await fetchCustomJSON(urlString: custom)
             let needle = trimmed.lowercased()
-            return all.filter {
-                "\($0.title ?? "") \($0.body) \($0.author) \($0.community ?? "")".lowercased().contains(needle)
+            return try await UniversalFeedParser.fetch(urlString: custom).filter {
+                "\($0.title ?? "") \($0.body) \($0.author) \($0.community ?? "") \($0.flairText ?? "")".lowercased().contains(needle)
             }
         }
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = settings.apiToken.trimmed
         guard !token.isEmpty else { return [] }
         let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
         guard let url = URL(string: "https://oauth.reddit.com/search.json?q=\(encoded)&limit=20&sort=relevance&raw_json=1") else {
             throw APIError.invalidURL
         }
-        let data = try await sendRequest(url: url, method: "GET", token: token, formBody: nil)
-        return try decodeRedditListing(data).posts
+        let data = try await send(url: url, method: "GET", token: token)
+        return try decodeListing(data).posts
     }
 
     func fetchComments(for post: SocialPost, settings: WatchQOLSettings) async throws -> [SocialComment] {
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else {
-            return post.comments
-        }
+        guard let token = liveToken(settings, postID: post.id) else { return post.comments }
         let cleanId = post.id.hasPrefix("t3_") ? String(post.id.dropFirst(3)) : post.id
         guard let url = URL(string: "https://oauth.reddit.com/comments/\(cleanId).json?limit=15&depth=3&raw_json=1") else {
             throw APIError.invalidURL
         }
-        let data = try await sendRequest(url: url, method: "GET", token: token, formBody: nil)
-        return parseCommentsJSON(data)
+        return parseCommentsJSON(try await send(url: url, method: "GET", token: token))
     }
 
     func testConnection(settings: WatchQOLSettings) async -> ConnectionTestResult {
         let start = Date()
-        let custom = settings.customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let elapsed = { Int(Date().timeIntervalSince(start) * 1000) }
+        let custom = settings.customFeedURL.trimmed
         if !custom.isEmpty {
             do {
-                let posts = try await fetchCustomJSON(urlString: custom)
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                let posts = try await UniversalFeedParser.fetch(urlString: custom)
+                let ms = elapsed()
                 return ConnectionTestResult(ok: true, summary: "Feed OK - \(posts.count) posts (\(ms) ms)", latencyMs: ms)
             } catch {
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: ms)
+                return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: elapsed())
             }
         }
-
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = settings.apiToken.trimmed
         guard !token.isEmpty else {
             return ConnectionTestResult(ok: false, summary: "Enter a Reddit OAuth token or RSS / Atom / JSON Feed URL first.", latencyMs: 0)
         }
-
         do {
             guard let url = URL(string: "https://oauth.reddit.com/api/v1/me") else { throw APIError.invalidURL }
-            let data = try await sendRequest(url: url, method: "GET", token: token, formBody: nil)
+            let data = try await send(url: url, method: "GET", token: token)
             let me = try JSONDecoder().decode(RedditMeResponse.self, from: data)
-            let ms = Int(Date().timeIntervalSince(start) * 1000)
-            let user = me.name.map { "u/\($0)" } ?? "Reddit user"
-            return ConnectionTestResult(ok: true, summary: "Connected as \(user) (\(ms) ms)", latencyMs: ms)
+            let ms = elapsed()
+            return ConnectionTestResult(ok: true, summary: "Connected as \(me.name.map { "u/\($0)" } ?? "Reddit user") (\(ms) ms)", latencyMs: ms)
         } catch {
-            let ms = Int(Date().timeIntervalSince(start) * 1000)
-            return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: ms)
+            return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: elapsed())
         }
     }
 
     func toggleLike(post: SocialPost, nowLiked: Bool, settings: WatchQOLSettings) async throws {
-        guard !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else { return }
         try await sendVote(postID: post.id, dir: nowLiked ? 1 : 0, settings: settings)
     }
 
     func toggleDownvote(post: SocialPost, nowDownvoted: Bool, settings: WatchQOLSettings) async throws {
-        guard !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else { return }
         try await sendVote(postID: post.id, dir: nowDownvoted ? -1 : 0, settings: settings)
     }
 
@@ -135,67 +112,45 @@ final class FeedAPIClient {
     }
 
     func toggleBookmark(post: SocialPost, nowBookmarked: Bool, settings: WatchQOLSettings) async throws {
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else { return }
-        let endpoint = nowBookmarked ? "https://oauth.reddit.com/api/save" : "https://oauth.reddit.com/api/unsave"
-        guard let url = URL(string: endpoint) else { throw APIError.invalidURL }
-        _ = try await sendRequest(url: url, method: "POST", token: token, formBody: ["id": post.id])
+        guard let token = liveToken(settings, postID: post.id),
+              let url = URL(string: nowBookmarked ? "https://oauth.reddit.com/api/save" : "https://oauth.reddit.com/api/unsave") else { return }
+        _ = try await send(url: url, method: "POST", token: token, formBody: ["id": post.id])
     }
 
     func sendReply(to post: SocialPost, text: String, settings: WatchQOLSettings) async throws {
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, !post.id.hasPrefix("t3_wr_preview"), !post.id.hasPrefix("t3_local") else { return }
-        guard let url = URL(string: "https://oauth.reddit.com/api/comment") else { throw APIError.invalidURL }
-        _ = try await sendRequest(
-            url: url,
-            method: "POST",
-            token: token,
-            formBody: ["thing_id": post.id, "text": text, "api_type": "json"]
-        )
+        guard let token = liveToken(settings, postID: post.id),
+              let url = URL(string: "https://oauth.reddit.com/api/comment") else { return }
+        _ = try await send(url: url, method: "POST", token: token, formBody: ["thing_id": post.id, "text": text, "api_type": "json"])
     }
 
     func createPost(text: String, destination: String, settings: WatchQOLSettings) async throws {
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return }
-        guard let url = URL(string: "https://oauth.reddit.com/api/submit") else { throw APIError.invalidURL }
-        var sub = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = settings.apiToken.trimmed
+        guard !token.isEmpty, let url = URL(string: "https://oauth.reddit.com/api/submit") else { return }
+        var sub = destination.trimmed
         if sub.lowercased().hasPrefix("r/") { sub = String(sub.dropFirst(2)) }
-        if sub.isEmpty { sub = "test" }
-        _ = try await sendRequest(
-            url: url,
-            method: "POST",
-            token: token,
-            formBody: ["sr": sub, "kind": "self", "title": text, "text": "", "api_type": "json"]
-        )
+        _ = try await send(url: url, method: "POST", token: token, formBody: ["sr": sub.isEmpty ? "test" : sub, "kind": "self", "title": text, "text": "", "api_type": "json"])
     }
 
-    // MARK: - Private helpers
+    // MARK: - Helpers
+
+    private func liveToken(_ settings: WatchQOLSettings, postID: String) -> String? {
+        let token = settings.apiToken.trimmed
+        guard !token.isEmpty, !postID.hasPrefix("t3_wr_preview"), !postID.hasPrefix("t3_local") else { return nil }
+        return token
+    }
 
     private func sendVote(postID: String, dir: Int, settings: WatchQOLSettings) async throws {
-        let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return }
-        guard let url = URL(string: "https://oauth.reddit.com/api/vote") else { throw APIError.invalidURL }
-        _ = try await sendRequest(url: url, method: "POST", token: token, formBody: ["id": postID, "dir": "\(dir)"])
+        guard let token = liveToken(settings, postID: postID),
+              let url = URL(string: "https://oauth.reddit.com/api/vote") else { return }
+        _ = try await send(url: url, method: "POST", token: token, formBody: ["id": postID, "dir": "\(dir)"])
     }
 
-    private func fetchCustomJSON(urlString: String) async throws -> [SocialPost] {
-        guard let url = URL(string: urlString) else { throw APIError.invalidURL }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 18
-        req.setValue("application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, */*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw APIError.httpStatus(http.statusCode, "Custom feed failed")
-        }
-        return try UniversalFeedParser.parse(data: data, sourceURL: url)
-    }
-
-    private func sendRequest(url: URL, method: String, token: String, formBody: [String: String]?) async throws -> Data {
+    private func send(url: URL, method: String, token: String, formBody: [String: String]? = nil) async throws -> Data {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 18
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("watchOS:com.wristreddit.app:v3.0.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("watchOS:com.wristreddit.app:v4.0.0", forHTTPHeaderField: "User-Agent")
         if let formBody {
             var comps = URLComponents()
             comps.queryItems = formBody.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -207,248 +162,140 @@ final class FeedAPIClient {
             if http.statusCode == 401 { throw APIError.unauthorized }
             if http.statusCode == 429 { throw APIError.rateLimited }
             if !(200...299).contains(http.statusCode) {
-                let snippet = String(data: data.prefix(140), encoding: .utf8) ?? "Request failed"
-                throw APIError.httpStatus(http.statusCode, snippet)
+                throw APIError.httpStatus(http.statusCode, String(data: data.prefix(140), encoding: .utf8) ?? "Request failed")
             }
         }
         return data
     }
 
-    private func decodeRedditListing(_ data: Data) throws -> FeedPage {
+    private func decodeListing(_ data: Data) throws -> FeedPage {
         let listing = try JSONDecoder().decode(RedditListingResponse.self, from: data)
-        let posts: [SocialPost] = listing.data.children.map { child in
+        let posts = listing.data.children.map { child -> SocialPost in
             let d = child.data
             let sub = d.subreddit_name_prefixed ?? "r/reddit"
-            let cleanInitials = String(sub.replacingOccurrences(of: "r/", with: "").prefix(2)).uppercased()
-            let mediaSource = d.crosspost_parent_list?.first ?? d
-
-            let galleryURLs = Self.extractGalleryImageURLs(from: mediaSource)
-            let directImage = galleryURLs.first ?? Self.extractImageURL(from: mediaSource)
-            let videoURL = mediaSource.secure_media?.reddit_video?.fallback_url?.unescapingHTMLEntities
-            let durationLabel = mediaSource.secure_media?.reddit_video?.duration.map { sec in
-                String(format: "%d:%02d", sec / 60, sec % 60)
-            }
-            let externalLink = Self.extractExternalLink(from: mediaSource)
-            let rawFlair = d.link_flair_text?.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines)
-            let flairText = (rawFlair?.isEmpty == false) ? rawFlair : nil
-            let isSpoiler = (d.spoiler ?? false) || (mediaSource.spoiler ?? false)
-            let isNSFW = (d.over_18 ?? false) || (mediaSource.over_18 ?? false)
-            let isPinned = d.stickied ?? false
-            let permalink = d.permalink.map { "https://www.reddit.com\($0)" } ?? "https://www.reddit.com/"
+            let media = d.crosspost_parent_list?.first ?? d
+            let galleryURLs = Self.extractGalleryURLs(from: media)
+            let directImage = galleryURLs.first ?? Self.extractImageURL(from: media)
+            let externalLink = Self.extractExternalLink(from: media)
+            let flair = d.link_flair_text?.unescapingHTMLEntities.trimmed
 
             return SocialPost(
                 id: d.name ?? "t3_\(d.id)",
                 author: "u/\(d.author ?? "redditor")",
                 handle: sub,
-                isVerified: false,
-                avatarInitials: cleanInitials.isEmpty ? "R" : cleanInitials,
+                avatarInitials: UniversalFeedParser.initials(from: sub),
                 avatarColorHex: "ff4500",
                 community: sub,
-                relativeTime: Self.relativeTime(utc: d.created_utc),
+                relativeTime: UniversalFeedParser.relativeTime(utc: d.created_utc),
                 title: d.title?.unescapingHTMLEntities,
                 body: (d.selftext ?? "").unescapingHTMLEntities,
                 imageURLString: directImage,
                 mediaGalleryURLStrings: galleryURLs,
-                videoURLString: videoURL,
-                videoDurationLabel: durationLabel,
+                videoURLString: media.secure_media?.reddit_video?.fallback_url?.unescapingHTMLEntities,
+                videoDurationLabel: media.secure_media?.reddit_video?.duration.map { UniversalFeedParser.formatDuration(seconds: $0) },
                 externalLinkURLString: externalLink?.url,
                 externalLinkDomain: externalLink?.domain,
-                flairText: flairText,
-                isSpoiler: isSpoiler,
-                isNSFW: isNSFW,
-                isPinned: isPinned,
-                webURLString: permalink,
+                flairText: flair?.isEmpty == false ? flair : nil,
+                isSpoiler: (d.spoiler ?? false) || (media.spoiler ?? false),
+                isNSFW: (d.over_18 ?? false) || (media.over_18 ?? false),
+                isPinned: d.stickied ?? false,
+                webURLString: d.permalink.map { "https://www.reddit.com\($0)" } ?? "https://www.reddit.com/",
                 likeCount: d.score ?? 0,
                 commentCount: d.num_comments ?? 0,
-                repostCount: 0,
                 isLiked: d.likes == true,
                 isDownvoted: d.likes == false,
-                isReposted: false,
-                isBookmarked: d.saved ?? false,
-                isRepostItem: false,
-                comments: []
+                isBookmarked: d.saved ?? false
             )
         }
         return FeedPage(posts: posts, nextCursor: listing.data.after)
     }
 
-    private static func extractGalleryImageURLs(from d: RedditListingResponse.ListingData.Child.PostData) -> [String] {
-        guard let items = d.gallery_data?.items, !items.isEmpty,
-              let metadata = d.media_metadata else {
-            return []
-        }
-        var urls: [String] = []
+    private static func extractGalleryURLs(from d: RedditListingResponse.PostData) -> [String] {
+        guard let items = d.gallery_data?.items, let metadata = d.media_metadata else { return [] }
         var seen = Set<String>()
-        for item in items {
-            guard let meta = metadata[item.media_id],
-                  let raw = meta.p?.last?.u ?? meta.s?.u else {
-                continue
-            }
-            let cleaned = raw.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty && seen.insert(cleaned).inserted {
-                urls.append(cleaned)
-            }
+        return items.compactMap { item in
+            guard let raw = metadata[item.media_id]?.p?.last?.u ?? metadata[item.media_id]?.s?.u else { return nil }
+            let cleaned = raw.unescapingHTMLEntities.trimmed
+            return (!cleaned.isEmpty && seen.insert(cleaned).inserted) ? cleaned : nil
         }
-        return urls
     }
 
-    private static func extractImageURL(from d: RedditListingResponse.ListingData.Child.PostData) -> String? {
-        if let url = d.url_overridden_by_dest {
-            let lower = url.lowercased()
-            if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp") {
-                return url.unescapingHTMLEntities
-            }
+    private static func extractImageURL(from d: RedditListingResponse.PostData) -> String? {
+        if let url = d.url_overridden_by_dest, imageExtensions.contains(where: { url.lowercased().hasSuffix($0) }) {
+            return url.unescapingHTMLEntities
         }
-        if let firstGalleryID = d.gallery_data?.items?.first?.media_id,
-           let meta = d.media_metadata?[firstGalleryID] {
-            if let best = meta.p?.last?.u ?? meta.s?.u {
-                return best.unescapingHTMLEntities
-            }
-        }
-        if let preview = d.preview?.images?.first?.source?.url {
-            return preview.unescapingHTMLEntities
-        }
-        return nil
+        return d.preview?.images?.first?.source?.url?.unescapingHTMLEntities
     }
 
-    private static func extractExternalLink(from d: RedditListingResponse.ListingData.Child.PostData) -> (url: String, domain: String)? {
+    private static func extractExternalLink(from d: RedditListingResponse.PostData) -> (url: String, domain: String)? {
         guard d.is_self != true,
-              let raw = d.url_overridden_by_dest?.unescapingHTMLEntities.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
+              let raw = d.url_overridden_by_dest?.unescapingHTMLEntities.trimmed, !raw.isEmpty,
               let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let rawHost = url.host?.lowercased() else {
-            return nil
-        }
-        let bareHost = rawHost.replacingOccurrences(of: "www.", with: "")
-        if bareHost == "reddit.com" || bareHost.hasSuffix(".reddit.com") ||
-           bareHost == "redd.it" || bareHost.hasSuffix(".redd.it") ||
-           bareHost == "reddituploads.com" || bareHost.hasSuffix(".reddituploads.com") {
-            return nil
-        }
-        let lowerPath = url.path.lowercased()
-        if lowerPath.hasSuffix(".jpg") || lowerPath.hasSuffix(".jpeg") ||
-           lowerPath.hasSuffix(".png") || lowerPath.hasSuffix(".webp") ||
-           lowerPath.hasSuffix(".gif") || lowerPath.hasSuffix(".mp4") {
-            return nil
-        }
-        return (raw, bareHost)
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = UniversalFeedParser.cleanDomain(from: url),
+              !excludedHosts.contains(host),
+              !excludedHosts.contains(where: { host.hasSuffix(".\($0)") }),
+              !mediaExtensions.contains(where: { url.path.lowercased().hasSuffix($0) }) else { return nil }
+        return (raw, host)
     }
 
     private func parseCommentsJSON(_ data: Data) -> [SocialComment] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              root.count >= 2,
-              let commentListing = root[1]["data"] as? [String: Any],
-              let children = commentListing["children"] as? [[String: Any]] else {
-            return []
-        }
-
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], root.count >= 2,
+              let children = (root[1]["data"] as? [String: Any])?["children"] as? [[String: Any]] else { return [] }
         var result: [SocialComment] = []
         func collect(_ items: [[String: Any]], depth: Int) {
-            for item in items {
-                guard result.count < 24 else { return }
+            for item in items where result.count < 24 {
                 guard (item["kind"] as? String) == "t1",
-                      let cData = item["data"] as? [String: Any],
-                      let body = cData["body"] as? String,
-                      body != "[deleted]", body != "[removed]" else {
-                    continue
-                }
-                let id = (cData["name"] as? String) ?? (cData["id"] as? String) ?? UUID().uuidString
-                let author = (cData["author"] as? String) ?? "redditor"
-                let score = (cData["score"] as? Int) ?? 0
-                let utc = cData["created_utc"] as? Double
-                result.append(
-                    SocialComment(
-                        id: id,
-                        author: "u/\(author)",
-                        handle: "u/\(author)",
-                        text: body.unescapingHTMLEntities,
-                        relativeTime: Self.relativeTime(utc: utc),
-                        score: score,
-                        depth: min(depth, 2)
-                    )
-                )
+                      let c = item["data"] as? [String: Any],
+                      let body = c["body"] as? String, body != "[deleted]", body != "[removed]" else { continue }
+                let author = (c["author"] as? String) ?? "redditor"
+                result.append(SocialComment(
+                    id: (c["name"] as? String) ?? (c["id"] as? String) ?? UUID().uuidString,
+                    author: "u/\(author)",
+                    handle: "u/\(author)",
+                    text: body.unescapingHTMLEntities,
+                    relativeTime: UniversalFeedParser.relativeTime(utc: c["created_utc"] as? Double),
+                    score: (c["score"] as? Int) ?? 0,
+                    depth: min(depth, 2)
+                ))
                 if depth < 2,
-                   let replies = cData["replies"] as? [String: Any],
-                   let rData = replies["data"] as? [String: Any],
-                   let rChildren = rData["children"] as? [[String: Any]] {
+                   let rChildren = ((c["replies"] as? [String: Any])?["data"] as? [String: Any])?["children"] as? [[String: Any]] {
                     collect(rChildren, depth: depth + 1)
                 }
             }
         }
-
         collect(children, depth: 0)
         return result
     }
-
-    private static func relativeTime(utc: Double?) -> String {
-        guard let utc else { return "now" }
-        let diff = max(0, Int(Date().timeIntervalSince1970 - utc))
-        if diff < 60 { return "\(diff)s" }
-        if diff < 3600 { return "\(diff / 60)m" }
-        if diff < 86400 { return "\(diff / 3600)h" }
-        return "\(diff / 86400)d"
-    }
 }
 
-private struct RedditMeResponse: Decodable {
-    let name: String?
-}
+private struct RedditMeResponse: Decodable { let name: String? }
 
 private struct RedditListingResponse: Decodable {
-    struct ListingData: Decodable {
-        struct Child: Decodable {
-            struct PostData: Decodable {
-                struct Preview: Decodable {
-                    struct ImageItem: Decodable {
-                        struct Source: Decodable { let url: String? }
-                        let source: Source?
-                    }
-                    let images: [ImageItem]?
-                }
-                struct SecureMedia: Decodable {
-                    struct RedditVideo: Decodable {
-                        let fallback_url: String?
-                        let duration: Int?
-                    }
-                    let reddit_video: RedditVideo?
-                }
-                struct GalleryData: Decodable {
-                    struct Item: Decodable { let media_id: String }
-                    let items: [Item]?
-                }
-                struct MediaMeta: Decodable {
-                    struct Img: Decodable { let u: String? }
-                    let s: Img?
-                    let p: [Img]?
-                }
-                let id: String
-                let name: String?
-                let title: String?
-                let selftext: String?
-                let author: String?
-                let subreddit_name_prefixed: String?
-                let created_utc: Double?
-                let score: Int?
-                let num_comments: Int?
-                let likes: Bool?
-                let saved: Bool?
-                let permalink: String?
-                let url_overridden_by_dest: String?
-                let link_flair_text: String?
-                let spoiler: Bool?
-                let over_18: Bool?
-                let stickied: Bool?
-                let is_self: Bool?
-                let preview: Preview?
-                let secure_media: SecureMedia?
-                let gallery_data: GalleryData?
-                let media_metadata: [String: MediaMeta]?
-                let crosspost_parent_list: [PostData]?
-            }
-            let data: PostData
+    struct PostData: Decodable {
+        struct Preview: Decodable {
+            struct ImageItem: Decodable { struct Source: Decodable { let url: String? }; let source: Source? }
+            let images: [ImageItem]?
         }
+        struct SecureMedia: Decodable {
+            struct RedditVideo: Decodable { let fallback_url: String?; let duration: Int? }
+            let reddit_video: RedditVideo?
+        }
+        struct GalleryData: Decodable { struct Item: Decodable { let media_id: String }; let items: [Item]? }
+        struct MediaMeta: Decodable { struct Img: Decodable { let u: String? }; let s: Img?; let p: [Img]? }
+        let id: String
+        let name, title, selftext, author, subreddit_name_prefixed, permalink, url_overridden_by_dest, link_flair_text: String?
+        let created_utc: Double?
+        let score, num_comments: Int?
+        let likes, saved, spoiler, over_18, stickied, is_self: Bool?
+        let preview: Preview?
+        let secure_media: SecureMedia?
+        let gallery_data: GalleryData?
+        let media_metadata: [String: MediaMeta]?
+        let crosspost_parent_list: [PostData]?
+    }
+    struct ListingData: Decodable {
+        struct Child: Decodable { let data: PostData }
         let after: String?
         let children: [Child]
     }
