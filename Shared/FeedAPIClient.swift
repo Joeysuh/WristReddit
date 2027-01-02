@@ -27,7 +27,7 @@ final class FeedAPIClient {
             return FeedPage(posts: try await UniversalFeedParser.fetch(urlString: custom), nextCursor: nil)
         }
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty else { return FeedPage(posts: AppBrand.previewPosts, nextCursor: nil) }
+        guard !token.isEmpty else { return FeedPage(posts: [], nextCursor: nil) }
 
         let sort = settings.sortOrder.rawValue
         var path = channel.query.lowercased().hasPrefix("r/")
@@ -135,7 +135,7 @@ final class FeedAPIClient {
 
     private func liveToken(_ settings: WatchQOLSettings, postID: String) -> String? {
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty, !postID.hasPrefix("t3_wr_preview"), !postID.hasPrefix("t3_local") else { return nil }
+        guard !token.isEmpty, !postID.hasPrefix("web-"), !postID.hasPrefix("t3_local") else { return nil }
         return token
     }
 
@@ -150,7 +150,7 @@ final class FeedAPIClient {
         req.httpMethod = method
         req.timeoutInterval = 18
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("watchOS:com.wristreddit.app:v4.0.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("watchOS:com.wristreddit.app:v5.0.0", forHTTPHeaderField: "User-Agent")
         if let formBody {
             var comps = URLComponents()
             comps.queryItems = formBody.map { URLQueryItem(name: $0.key, value: $0.value) }
